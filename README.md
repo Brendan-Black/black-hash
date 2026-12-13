@@ -24,28 +24,39 @@ let id256 = Sha256::digest(b"blob 5\0hello");
 
 ## Collision detection
 
-`Sha1Checked` is a port of [sha1collisiondetection](https://github.com/cr-marcstevens/sha1collisiondetection) by Marc
-Stevens and Dan Shumow, the SHA-1 git uses. Every practical collision attack on SHA-1 (SHAttered in 2017, SHA-mbles in
-2020) builds near-collision blocks along one of 32 known disturbance vectors. Each block is checked against them: cheap
-bit conditions rule most vectors out, and for each one left, the block an attacker would pair with this one is
-recomputed from a state saved mid-compression. If it gives the same output, the data is one half of an attack, and
-`finish` returns `Err(Collision)`. The error says which block, and carries git's "hardened" digest, which hashes that
-block three times so the pair no longer match. Git prints that digest in its "SHA-1 appears to be part of a collision
-attack" error.
+`Sha1Checked` detects the SHA-1 collision attacks git refuses, written from Marc Stevens, "Counter-cryptanalysis"
+(CRYPTO 2013), and Marc Stevens and Dan Shumow, "Speeding up detection of SHA-1 collision attacks using unavoidable
+attack conditions" (USENIX Security 2017). Every practical collision attack on SHA-1 (SHAttered in 2017, SHA-mbles in
+2020) builds near-collision blocks along one of 32 known disturbance vectors. Each block is checked against them: for
+each vector, the block an attacker would pair with this one is run from the state saved mid-compression, back to its
+input and forward to its output. If its output equals this block's, the data is one half of an attack, and `finish`
+returns `Err(Collision)`. The error carries the plain SHA-1 of all the data (`digest()`), which is what git prints in
+its "SHA-1 appears to be part of a collision attack" error, and the byte offset of the first block that completes an
+attack (`offset()`, a multiple of 64). Hashing goes on as plain SHA-1 after a detection.
 
-Ordinary data gives exactly SHA-1's digest. The detection costs about a quarter of plain SHA-1's speed.
+Ordinary data gives exactly SHA-1's digest.
 
-The disturbance vector table and bit conditions in `src/sha1dc/ubc.rs` were converted mechanically from the C
-original's generated `ubc_check.c`, and carry its MIT license notice.
+A pre-filter chooses which vectors are worth testing for each block. It changes no result, only the speed:
+
+- `Ubc`, the default (`Sha1Checked::new()`): the unavoidable bit conditions of the 2017 paper, 372 relations between
+  message bits, evaluated bit-sliced. About one block in twenty needs one extra compression.
+- `NoPrefilter` (`Sha1Checked::with_prefilter(NoPrefilter)`): every block against all 32 vectors, about 33
+  compressions per block. The reference the default is tested against.
+
+`Prefilter` is sealed: a filter that wrongly drops a vector would let an attack through.
+
+0.2.0 is a breaking change from 0.1: this is a clean rewrite, `Collision` now carries the plain digest and the offset
+(0.1 carried a "hardened" digest, which git does not print), and `Prefilter`, `Ubc` and `NoPrefilter` are new.
 
 ## Speed
 
-Software only for now, measured on 256 MB:
+Software only for now, measured on 256 MB (`cargo test --release -- --ignored --nocapture speed_report` for SHA-1):
 
 | | black-hash | For comparison |
 | --- | --- | --- |
 | `Sha1` | 615 MB/s | `sha1sum` (SHA-NI): 1970 MB/s |
-| `Sha1Checked` | 447 MB/s | `git hash-object`, the C original: 743 MB/s |
+| `Sha1Checked` | 321 MB/s | `git hash-object`, the C original: 743 MB/s |
+| `Sha1Checked<NoPrefilter>` | 21 MB/s | |
 | `Sha256` | 405 MB/s | `sha256sum` (SHA-NI): 2081 MB/s |
 
 The crate is `#![forbid(unsafe_code)]`. Hardware SHA (x86 SHA extensions, ARMv8 crypto) for `Sha1` and `Sha256` is
@@ -63,11 +74,12 @@ field. Other designs (BLAKE3) bring their own.
 ## Tests
 
 `cargo test` runs everywhere:
-- the FIPS 180 examples
-- the SHAttered and SHA-mbles collision pairs in `tests/data`: both detected, and not with any byte of the colliding
-  block changed
-- collision detection against checking every vector without the bit conditions
-- the vector table against SHA-1's message expansion
+- the FIPS 180 examples, whole and fed in pieces
+- the SHAttered and SHA-mbles collision pairs in `tests/data`: both halves refused with the plain digest and the
+  block's offset, after more data too; not refused behind a prefix, or with a byte of the colliding block changed
+- the same results with the `Ubc` pre-filter as with `NoPrefilter`, and the bit-sliced filter against a plain
+  reading of its table
+- the disturbance vectors against SHA-1's message expansion and the published spot values
 
 `tests/tools_crosscheck.rs` also checks against the system's `sha1sum` and `sha256sum`, and against git's object IDs
 in SHA-1 and SHA-256 repositories. Each part skips itself where its tool isn't installed.
