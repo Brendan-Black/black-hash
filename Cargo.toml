@@ -7,7 +7,7 @@ repository = "https://github.com/Brendan-Black/black-hash"
 description = "SHA-1, collision-detecting SHA-1 and SHA-256, with no dependencies"
 
 [package.metadata.black]
-version = "0.6.0"
+version = "0.7.0"
 
 # No dependencies of any kind.
 [dependencies]
