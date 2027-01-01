@@ -50,14 +50,14 @@ A pre-filter chooses which vectors are worth testing for each block. It changes 
 
 ## Speed
 
-Software only for now, measured on 256 MB (`cargo test --release -- --ignored --nocapture speed_report` for SHA-1):
+Software only for now, measured on one core of a Ryzen 9 9900X in 64 KiB pieces (`cargo bench`):
 
 | | black-hash | For comparison |
 | --- | --- | --- |
-| `Sha1` | 615 MB/s | `sha1sum` (SHA-NI): 1970 MB/s |
-| `Sha1Checked` | 321 MB/s | `git hash-object`, the C original: 743 MB/s |
-| `Sha1Checked<NoPrefilter>` | 21 MB/s | |
-| `Sha256` | 405 MB/s | `sha256sum` (SHA-NI): 2081 MB/s |
+| `Sha1` | 1450 MB/s | `sha1sum` (SHA-NI): 2010 MB/s |
+| `Sha1Checked` | 800 MB/s | `git hash-object`, the C original: 743 MB/s |
+| `Sha1Checked<NoPrefilter>` | 23 MB/s | |
+| `Sha256` | 650 MB/s | `sha256sum` (SHA-NI): 1910 MB/s |
 
 The crate is `#![forbid(unsafe_code)]`. Hardware SHA (x86 SHA extensions, ARMv8 crypto) for `Sha1` and `Sha256` is
 planned. It needs `std::arch` intrinsics, so it will be the crate's only `unsafe`: one module, chosen at run time
@@ -79,6 +79,7 @@ field. Other designs (BLAKE3) bring their own.
   block's offset, after more data too; not refused behind a prefix, or with a byte of the colliding block changed
 - the same results with the `Ubc` pre-filter as with `NoPrefilter`, and the bit-sliced filter against a plain
   reading of its table
+- random messages in random pieces against SHA-1 and SHA-256 written out as the standard states them (`tests/plain.rs`)
 - the disturbance vectors against SHA-1's message expansion and the published spot values
 
 `tests/tools_crosscheck.rs` also checks against the system's `sha1sum` and `sha256sum`, and against git's object IDs
