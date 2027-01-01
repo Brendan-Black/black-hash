@@ -6,7 +6,7 @@ use std::arch::x86_64::*;
 
 use super::Engine;
 use crate::block::BLOCK;
-use crate::collision::{self, Columns};
+use crate::collision::Columns;
 use crate::sha1::{self, Expanded};
 use crate::sha256;
 
@@ -44,7 +44,11 @@ impl Engine for Sha {
 
 	#[inline]
 	fn columns(self, w: &Expanded) -> Columns {
-		collision::columns(w)
+		// SAFETY: the function needs only sse2, which every x86-64 processor has.
+		#[expect(unsafe_code, reason = "calls a function compiled for vector instructions")]
+		unsafe {
+			columns_by_vectors(w)
+		}
 	}
 }
 
@@ -69,6 +73,35 @@ fn vector([a, b, c, d]: [u32; 4]) -> __m128i {
 fn highest_first(v: __m128i) -> [u32; 4] {
 	let v = _mm_shuffle_epi32::<0b00_01_10_11>(v);
 	[_mm_extract_epi32::<0>(v), _mm_extract_epi32::<1>(v), _mm_extract_epi32::<2>(v), _mm_extract_epi32::<3>(v)].map(i32::cast_unsigned)
+}
+
+/// Bits 0 to 7, then bits 24 to 31, of words 33 to 64: one `u32` for each bit, word t at bit t − 33.
+#[inline]
+#[target_feature(enable = "sse2")]
+fn columns_by_vectors(w: &Expanded) -> Columns {
+	let four = |t: usize| vector([w[t + 3], w[t + 2], w[t + 1], w[t]]);
+	// Words 32 to 63, with word 64 in place of word 32: so the vectors are those the words were stored as, and can be
+	// loaded at once. Turning each column by one bit at the end puts word 64 last.
+	let words = [vector([w[35], w[34], w[33], w[64]]), four(36), four(40), four(44), four(48), four(52), four(56), four(60)];
+	// One byte of each of 16 words, in one vector.
+	let bytes = |v: [__m128i; 4]| _mm_packus_epi16(_mm_packs_epi32(v[0], v[1]), _mm_packs_epi32(v[2], v[3]));
+	let low = |n: usize| _mm_and_si128(words[n], _mm_set1_epi32(0xFF));
+	let high = |n: usize| _mm_srli_epi32::<24>(words[n]);
+	let mut halves = [
+		[bytes([low(0), low(1), low(2), low(3)]), bytes([low(4), low(5), low(6), low(7)])],
+		[bytes([high(0), high(1), high(2), high(3)]), bytes([high(4), high(5), high(6), high(7)])],
+	];
+	let mut columns = [0; 16];
+	for (columns, [first, other]) in columns.as_chunks_mut::<8>().0.iter_mut().zip(&mut halves) {
+		for column in columns.iter_mut().rev() {
+			// The highest bit of each byte; then the next bit becomes the highest.
+			let bits = _mm_movemask_epi8(*first) | _mm_movemask_epi8(*other) << 16;
+			*column = bits.cast_unsigned().rotate_right(1);
+			*first = _mm_add_epi8(*first, *first);
+			*other = _mm_add_epi8(*other, *other);
+		}
+	}
+	columns
 }
 
 #[target_feature(enable = "sha,ssse3,sse4.1")]
