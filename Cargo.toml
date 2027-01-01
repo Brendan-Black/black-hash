@@ -12,6 +12,11 @@ version = "0.7.0"
 # No dependencies of any kind.
 [dependencies]
 
+# Its own `main`, so that it needs neither a dependency nor the unstable test harness.
+[[bench]]
+name = "speed"
+harness = false
+
 # black-rust: compiler and Clippy lints. Owned by cargo black; edit it in black-rust, not here.
 # Everything else is rustc's and Clippy's defaults, which `cargo black check` runs with -D warnings.
 [lints.rust]
