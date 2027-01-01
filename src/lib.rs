@@ -22,10 +22,11 @@
 //! # Ok::<(), black_hash::Collision>(())
 //! ```
 //!
-//! There is no `unsafe` code. Hardware-accelerated SHA-1 and SHA-256 (x86 SHA extensions, ARMv8 crypto) will need
-//! it; when they come, they will be the only `unsafe` in the crate, each block saying why it is sound.
+//! On an x86-64 processor with the SHA instructions all three use them, chosen at run time; elsewhere they run on safe
+//! code alone, and the digests are the same. Calling the code compiled for those instructions is the crate's only
+//! `unsafe`, in one module, each call saying why it is sound.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod block;
 mod collision;

@@ -1,7 +1,11 @@
 //! Who does the work of a hash: the safe code, which runs on any processor, or a processor's own instructions.
 //!
 //! [`Engine`] is the seam between the two. The hashers, the padding and the collision check know only the trait;
-//! [`with_best`] is the one place that picks. An engine for another processor is a module and a line there, and every test that runs [`with_every`](tests::with_every) engine then runs with it too.
+//! [`with_best`] is the one place that picks. An engine for another processor is a module beside `x86` and a line
+//! there, and every test that runs [`with_every`](tests::with_every) engine then runs with it too.
+
+#[cfg(target_arch = "x86_64")]
+mod x86;
 
 use crate::block::BLOCK;
 use crate::collision::{self, Columns};
@@ -71,12 +75,16 @@ pub trait Work {
 /// the standard library remembers what the processor can do, but the engine's loop has to be entered again.
 #[inline]
 pub fn with_best<W: Work>(work: W) -> W::Output {
+	#[cfg(target_arch = "x86_64")]
+	if let Some(engine) = allowed(x86::Sha::detect()) {
+		return work.with(engine);
+	}
 	work.with(Safe)
 }
 
 /// A test can forbid engines, so that the others get tested too on a processor that has a better one.
 #[inline(always)]
-#[expect(dead_code, reason = "only the safe code is there to pick")]
+#[cfg_attr(not(target_arch = "x86_64"), expect(dead_code, reason = "only the safe code is there to pick"))]
 fn allowed<E: Engine>(engine: Option<E>) -> Option<E> {
 	#[cfg(test)]
 	let engine = engine.filter(|_| !tests::is_forbidden::<E>());
