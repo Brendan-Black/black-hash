@@ -209,3 +209,27 @@ fn the_bit_sliced_prefilter_reads_the_table_plainly() {
 		assert_eq!(Ubc.candidates(&w), plain, "block {n}");
 	}
 }
+
+/// Random blocks seldom break exactly one relation of a vector, so they would not show that one is never tested. Here
+/// each relation in turn is the only one of its vector that the words break.
+#[test]
+fn the_prefilter_tests_every_relation() {
+	let random = noise(372, 80 * 4);
+	for (n, one) in RELATIONS.iter().enumerate() {
+		let mut w: Expanded = [0; 80];
+		for (word, bytes) in w.iter_mut().zip(random.as_chunks::<4>().0) {
+			*word = u32::from_be_bytes(*bytes);
+		}
+		// Flip a bit of each relation that isn't as wanted, until all are; the pre-filter takes any 80 words.
+		let mut set = |one_holds: bool| {
+			for _ in 0..100 {
+				let wrong = RELATIONS.iter().enumerate().find(|(m, r)| r.dv == one.dv && r.holds(&w) != (*m != n || one_holds));
+				let Some((_, r)) = wrong else { return Ubc.candidates(&w) >> one.dv & 1 };
+				w[r.j] ^= 1 << r.p;
+			}
+			panic!("relation {n}: its vector's relations don't settle");
+		};
+		assert_eq!(set(true), 1, "relation {n} holds, and so do its vector's others");
+		assert_eq!(set(false), 0, "relation {n} is broken");
+	}
+}

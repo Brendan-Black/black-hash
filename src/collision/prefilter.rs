@@ -39,52 +39,76 @@ pub struct Ubc;
 
 impl sealed::Sealed for Ubc {}
 
-/// Columns are built from the words in five runs of eight, from word 32: the relations name words 35 to 64.
-const FIRST_WORD: usize = 32;
-const RUNS: usize = 5;
+/// The columns hold 32 words from word 33: the relations name words 35 to 64.
+const FIRST_WORD: usize = 33;
 
-/// A column holds one bit position of words 32 to 71, word t at bit t − 32 + `MARGIN`. The margin keeps every shift
+/// A column holds one bit position of words 33 to 64, word t at bit t − 33 + `MARGIN`. The margin keeps every shift
 /// in [`Template`] non-negative.
 const MARGIN: usize = 24;
-const _: () = assert!(MARGIN.is_multiple_of(8) && MARGIN / 8 + RUNS == 8, "a column is the margin and the runs, a u64");
+const _: () = assert!(MARGIN + 32 <= u64::BITS as usize, "a column is the margin and 32 words, in a u64");
 
 /// The bit positions with a column: the low byte and the high byte of each word.
 const LOW: u32 = 8;
 const HIGH: u32 = 24;
 const COLUMNS: usize = 2 * LOW as usize;
 
-/// Transpose the 8×8 bit matrix whose row i is byte i of `x`: bit j of byte i moves to bit i of byte j. The
-/// three-swap method of Warren, Hacker's Delight.
-fn transpose8(mut x: u64) -> u64 {
-	let t = (x ^ (x >> 7)) & 0x00AA_00AA_00AA_00AA;
-	x ^= t ^ (t << 7);
-	let t = (x ^ (x >> 14)) & 0x0000_CCCC_0000_CCCC;
-	x ^= t ^ (t << 14);
-	let t = (x ^ (x >> 28)) & 0x0000_0000_F0F0_F0F0;
-	x ^ t ^ (t << 28)
+/// The columns of the block with expanded message `w`.
+fn columns(w: &Expanded) -> [u64; COLUMNS] {
+	// The two bytes of a word that have columns, as the low half.
+	let wanted = |word: u32| (word & 0xFF) | (word >> 16 & 0xFF00);
+	// Two 16×16 bit matrices side by side, a word to a row: in the low halves the first 16 words, in the high halves the
+	// other 16.
+	let mut rows = [0u32; COLUMNS];
+	let (first, other) = w[FIRST_WORD..FIRST_WORD + 2 * COLUMNS].split_at(COLUMNS);
+	for (row, (a, b)) in rows.iter_mut().zip(first.iter().zip(other)) {
+		*row = wanted(*a) | wanted(*b) << 16;
+	}
+	// Transpose both: swap the off-diagonal quarters, then those of each quarter, and so on (Warren, Hacker's Delight).
+	for (size, mask) in [(8, 0x00FF_00FF), (4, 0x0F0F_0F0F), (2, 0x3333_3333), (1, 0x5555_5555)] {
+		for pair in rows.chunks_exact_mut(2 * size) {
+			let (upper, lower) = pair.split_at_mut(size);
+			for (u, l) in upper.iter_mut().zip(lower) {
+				let t = ((*u >> size) ^ *l) & mask;
+				*l ^= t;
+				*u ^= t << size;
+			}
+		}
+	}
+	rows.map(|row| u64::from(row) << MARGIN)
 }
+
+/// Test template `N`. The table is read when this is compiled, so what runs is two shifts and a few operations on
+/// registers, and nothing at all for a template that only fills the table up.
+#[inline(always)]
+fn test_template<const N: usize>(columns: &[u64; COLUMNS], broken: &mut [u64; GROUPS.len()]) {
+	let t = const { TEMPLATES[N] };
+	let bits = (columns[t.first] >> t.first_shift) ^ (columns[t.second] >> t.second_shift) ^ t.flip;
+	broken[t.group] |= bits & t.vectors;
+}
+
+/// Test the ten templates of each of the tens named. A loop over the table gives the same and takes longer: the
+/// compiler leaves it a loop.
+macro_rules! test_tens {
+	($columns:ident, $broken:ident, $($ten:literal)*) => {
+		$(test_tens!(@ $columns, $broken, $ten, 0 1 2 3 4 5 6 7 8 9);)*
+	};
+	(@ $columns:ident, $broken:ident, $ten:literal, $($one:literal)*) => {
+		$(test_template::<{ 10 * $ten + $one }>(&$columns, &mut $broken);)*
+	};
+}
+const _: () = assert!(TEMPLATES.len() == 70, "the tens that `candidates` names are the table's");
 
 impl Prefilter for Ubc {
 	/// Bit-sliced: vectors of one family and bit b whose K differ by one have relations shifted by one word, so a
 	/// relation is tested for all of them at once, on columns of the message bits.
 	fn candidates(&self, w: &Expanded) -> u32 {
-		// Byte MARGIN/8 + r of column c: bit c's position in words FIRST_WORD + 8r to FIRST_WORD + 8r + 7.
-		let mut bytes = [[0u8; 8]; COLUMNS];
-		let (runs, _) = w[FIRST_WORD..].as_chunks::<8>();
-		for (run, words) in runs.iter().take(RUNS).enumerate() {
-			let low = words.iter().rev().fold(0u64, |x, word| x << 8 | u64::from(*word as u8));
-			let high = words.iter().rev().fold(0u64, |x, word| x << 8 | u64::from((word >> HIGH) as u8));
-			for (p, (l, h)) in transpose8(low).to_le_bytes().into_iter().zip(transpose8(high).to_le_bytes()).enumerate() {
-				bytes[p][MARGIN / 8 + run] = l;
-				bytes[LOW as usize + p][MARGIN / 8 + run] = h;
-			}
-		}
-		let columns = bytes.map(u64::from_le_bytes);
+		let columns = columns(w);
 		// Per group, bit K − K_min set: the vector (family, K, b) broke a relation.
 		let mut broken = [0u64; GROUPS.len()];
-		for t in &TEMPLATES {
-			let bits = (columns[t.first] >> t.first_shift) ^ (columns[t.second] >> t.second_shift) ^ t.flip;
-			broken[t.group] |= bits & t.vectors;
+		test_tens!(columns, broken, 0 1 2 3 4 5 6);
+		// Ordinary blocks break them all, nineteen in twenty.
+		if broken == ALL_BROKEN {
+			return 0;
 		}
 		let mut keep = 0;
 		for (n, (group, shift)) in PLACES.iter().enumerate() {
@@ -142,8 +166,21 @@ struct Group {
 
 /// Each vector's group, and its bit within the group's set: K − K_min.
 static PLACES: [(usize, u32); COUNT] = places();
-static TEMPLATES: [Template; template_count()] = templates();
+const TEMPLATES: [Template; template_count().next_multiple_of(10)] = templates();
 const GROUPS: [Group; group_count()] = groups();
+
+/// What `broken` is when no vector is left: every vector's bit, per group.
+const ALL_BROKEN: [u64; GROUPS.len()] = {
+	let places = places();
+	let mut out = [0; GROUPS.len()];
+	let mut n = 0;
+	while n < COUNT {
+		let (group, shift) = places[n];
+		out[group] |= 1 << shift;
+		n += 1;
+	}
+	out
+};
 
 const fn same(a: Family, b: Family) -> bool {
 	a as u8 == b as u8
@@ -269,12 +306,13 @@ const fn template_count() -> usize {
 	TEMPLATE_LIST.1
 }
 
-const fn templates() -> [Template; template_count()] {
-	let (list, _) = TEMPLATE_LIST;
+/// The templates, filled up to whole tens with ones that test no vector.
+const fn templates() -> [Template; template_count().next_multiple_of(10)] {
+	let (list, count) = TEMPLATE_LIST;
 	let empty = Template { group: 0, first: 0, first_shift: 0, second: 0, second_shift: 0, flip: 0, vectors: 0 };
-	let mut out = [empty; template_count()];
+	let mut out = [empty; template_count().next_multiple_of(10)];
 	let mut i = 0;
-	while i < out.len() {
+	while i < count {
 		out[i] = list[i];
 		i += 1;
 	}
