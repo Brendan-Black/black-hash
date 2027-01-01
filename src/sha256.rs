@@ -4,11 +4,15 @@ use std::convert::Infallible;
 
 use crate::Hasher;
 use crate::block::{BLOCK, Blocks};
+use crate::engine::{self, Engine, Work};
 
 /// The digest's length in bytes.
 const LEN: usize = 32;
 
-const INITIAL: [u32; 8] = [0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a, 0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19];
+/// The chaining value: the variables a to h.
+pub(crate) type State = [u32; 8];
+
+const INITIAL: State = [0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a, 0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19];
 
 const K: [u32; 64] = [
 	0x428a_2f98,
@@ -80,7 +84,7 @@ const K: [u32; 64] = [
 /// SHA-256.
 #[derive(Clone)]
 pub struct Sha256 {
-	state: [u32; 8],
+	state: State,
 	blocks: Blocks,
 }
 
@@ -92,13 +96,13 @@ impl Sha256 {
 	/// Feed it more data.
 	pub fn update(&mut self, data: &[u8]) {
 		let state = &mut self.state;
-		self.blocks.update(data, |block| compress(state, block));
+		self.blocks.update_runs(data, |blocks| engine::with_best(Compress { state, blocks }));
 	}
 
 	/// The digest of everything fed in.
 	pub fn finish(mut self) -> [u8; LEN] {
 		let state = &mut self.state;
-		self.blocks.finish(|block| compress(state, block));
+		self.blocks.finish_runs(|blocks| engine::with_best(Compress { state, blocks }));
 		let mut out = [0; LEN];
 		for (bytes, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(&self.state) {
 			*bytes = word.to_be_bytes();
@@ -111,6 +115,18 @@ impl Sha256 {
 		let mut h = Self::new();
 		h.update(data);
 		h.finish()
+	}
+}
+
+struct Compress<'a> {
+	state: &'a mut State,
+	blocks: &'a [[u8; BLOCK]],
+}
+
+impl Work for Compress<'_> {
+	type Output = ();
+	fn with(self, engine: impl Engine) {
+		engine.sha256(self.state, self.blocks);
 	}
 }
 
@@ -178,7 +194,9 @@ macro_rules! eight_steps {
 	};
 }
 
-fn compress(state: &mut [u32; 8], block: &[u8; BLOCK]) {
+/// The whole compression function.
+#[inline]
+pub(crate) fn compress(state: &mut State, block: &[u8; BLOCK]) {
 	// The last 16 words of the message schedule, word t at t mod 16. Each is computed at the step that uses it, while
 	// the processor waits for the steps before; the whole schedule ahead of the steps was slower, in vectors too.
 	let mut w = [0u32; 16];

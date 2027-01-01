@@ -5,11 +5,19 @@
 //! behaviour the other is tested against.
 
 use super::vectors::{COUNT, Family, NAMES, index};
+use crate::engine::{self, Engine, Work};
 use crate::sha1::Expanded;
 
 mod sealed {
+	use super::{Engine, Expanded};
+
 	/// Only this crate's filters: a wrong one would hide attacks.
-	pub trait Sealed {}
+	pub trait Sealed {
+		/// [`super::Prefilter::candidates`], with the work done by `engine`.
+		fn candidates_by(&self, engine: impl Engine, w: &Expanded) -> u32
+		where
+			Self: Sized;
+	}
 }
 
 /// Chooses which disturbance vectors to test a block against. The two in this crate are [`Ubc`] (the default) and
@@ -20,14 +28,32 @@ pub trait Prefilter: sealed::Sealed {
 	fn candidates(&self, w: &Expanded) -> u32;
 }
 
+const _: Option<&dyn Prefilter> = None; // Callers may have one, so the sealed method asks for a `Sized` filter.
+
+struct Candidates<'a, F> {
+	filter: &'a F,
+	w: &'a Expanded,
+}
+
+impl<F: Prefilter> Work for Candidates<'_, F> {
+	type Output = u32;
+	fn with(self, engine: impl Engine) -> u32 {
+		self.filter.candidates_by(engine, self.w)
+	}
+}
+
 /// Test every block against all 32 vectors: about 33 compressions per block. The reference behaviour.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct NoPrefilter;
 
-impl sealed::Sealed for NoPrefilter {}
-
 impl Prefilter for NoPrefilter {
 	fn candidates(&self, _: &Expanded) -> u32 {
+		u32::MAX
+	}
+}
+
+impl sealed::Sealed for NoPrefilter {
+	fn candidates_by(&self, _: impl Engine, _: &Expanded) -> u32 {
 		u32::MAX
 	}
 }
@@ -37,13 +63,17 @@ impl Prefilter for NoPrefilter {
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Ubc;
 
-impl sealed::Sealed for Ubc {}
+impl Prefilter for Ubc {
+	fn candidates(&self, w: &Expanded) -> u32 {
+		engine::with_best(Candidates { filter: self, w })
+	}
+}
 
 /// The columns hold 32 words from word 33: the relations name words 35 to 64.
 const FIRST_WORD: usize = 33;
 
-/// A column holds one bit position of words 33 to 64, word t at bit t − 33 + `MARGIN`. The margin keeps every shift
-/// in [`Template`] non-negative.
+/// As it is tested, a column has word t at bit t − 33 + `MARGIN`. The margin keeps every shift in [`Template`]
+/// non-negative.
 const MARGIN: usize = 24;
 const _: () = assert!(MARGIN + 32 <= u64::BITS as usize, "a column is the margin and 32 words, in a u64");
 
@@ -52,8 +82,12 @@ const LOW: u32 = 8;
 const HIGH: u32 = 24;
 const COLUMNS: usize = 2 * LOW as usize;
 
+/// The low byte's bits, then the high byte's, each bit as a column: bit n is that bit of word [`FIRST_WORD`] + n.
+pub(crate) type Columns = [u32; COLUMNS];
+
 /// The columns of the block with expanded message `w`.
-fn columns(w: &Expanded) -> [u64; COLUMNS] {
+#[inline(always)]
+pub(crate) fn columns(w: &Expanded) -> Columns {
 	// The two bytes of a word that have columns, as the low half.
 	let wanted = |word: u32| (word & 0xFF) | (word >> 16 & 0xFF00);
 	// Two 16×16 bit matrices side by side, a word to a row: in the low halves the first 16 words, in the high halves the
@@ -74,7 +108,7 @@ fn columns(w: &Expanded) -> [u64; COLUMNS] {
 			}
 		}
 	}
-	rows.map(|row| u64::from(row) << MARGIN)
+	rows
 }
 
 /// Test template `N`. The table is read when this is compiled, so what runs is two shifts and a few operations on
@@ -98,11 +132,12 @@ macro_rules! test_tens {
 }
 const _: () = assert!(TEMPLATES.len() == 70, "the tens that `candidates` names are the table's");
 
-impl Prefilter for Ubc {
+impl sealed::Sealed for Ubc {
 	/// Bit-sliced: vectors of one family and bit b whose K differ by one have relations shifted by one word, so a
 	/// relation is tested for all of them at once, on columns of the message bits.
-	fn candidates(&self, w: &Expanded) -> u32 {
-		let columns = columns(w);
+	#[inline]
+	fn candidates_by(&self, engine: impl Engine, w: &Expanded) -> u32 {
+		let columns = engine.columns(w).map(|column| u64::from(column) << MARGIN);
 		// Per group, bit K − K_min set: the vector (family, K, b) broke a relation.
 		let mut broken = [0u64; GROUPS.len()];
 		test_tens!(columns, broken, 0 1 2 3 4 5 6);

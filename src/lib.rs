@@ -29,6 +29,7 @@
 
 mod block;
 mod collision;
+mod engine;
 mod sha1;
 mod sha256;
 
@@ -105,5 +106,10 @@ mod tests {
 			assert_eq!(in_pieces::<Sha1Checked<NoPrefilter>>(data), sha1);
 			assert_eq!(in_pieces::<Sha256>(data), sha256);
 		}
+	}
+
+	#[test]
+	fn fips_180_examples_with_every_engine() {
+		engine::tests::with_every(fips_180_examples_whole_and_in_pieces);
 	}
 }

@@ -5,6 +5,7 @@ use std::ops::Range;
 
 use crate::Hasher;
 use crate::block::{BLOCK, Blocks};
+use crate::engine::{self, Engine, Work};
 
 /// The digest's length in bytes.
 pub(crate) const LEN: usize = 20;
@@ -33,17 +34,13 @@ impl Sha1 {
 	/// Feed it more data.
 	pub fn update(&mut self, data: &[u8]) {
 		let state = &mut self.state;
-		self.blocks.update(data, |block| {
-			compress(state, block);
-		});
+		self.blocks.update_runs(data, |blocks| engine::with_best(Compress { state, blocks }));
 	}
 
 	/// The digest of everything fed in.
 	pub fn finish(mut self) -> [u8; LEN] {
 		let state = &mut self.state;
-		self.blocks.finish(|block| {
-			compress(state, block);
-		});
+		self.blocks.finish_runs(|blocks| engine::with_best(Compress { state, blocks }));
 		to_bytes(&self.state)
 	}
 
@@ -52,6 +49,18 @@ impl Sha1 {
 		let mut h = Self::new();
 		h.update(data);
 		h.finish()
+	}
+}
+
+struct Compress<'a> {
+	state: &'a mut State,
+	blocks: &'a [[u8; BLOCK]],
+}
+
+impl Work for Compress<'_> {
+	type Output = ();
+	fn with(self, engine: impl Engine) {
+		engine.sha1(self.state, self.blocks, |_, _, _| ());
 	}
 }
 

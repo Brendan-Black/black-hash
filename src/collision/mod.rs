@@ -14,10 +14,12 @@ mod vectors;
 
 use std::fmt;
 
+pub(crate) use prefilter::{Columns, columns};
 pub use prefilter::{NoPrefilter, Prefilter, Ubc};
 
 use crate::Hasher;
 use crate::block::{BLOCK, Blocks};
+use crate::engine::{self, Engine, Work};
 use crate::sha1::{self, Expanded, INITIAL, LEN, State};
 use vectors::{TestStep, VECTORS, Vector};
 
@@ -91,13 +93,15 @@ impl<F: Prefilter> Sha1Checked<F> {
 	/// Feed it more data.
 	pub fn update(&mut self, data: &[u8]) {
 		let Self { state, blocks, filter, compressed, attack } = self;
-		blocks.update(data, |block| compress(state, block, filter, compressed, attack));
+		blocks.update_runs(data, |blocks| engine::with_best(Compress { state, blocks, filter, compressed, attack }));
 	}
 
 	/// The digest of everything fed in, or the refusal if any block completed an attack.
 	pub fn finish(self) -> Result<[u8; LEN], Collision> {
 		let Self { mut state, blocks, filter, mut compressed, mut attack } = self;
-		blocks.finish(|block| compress(&mut state, block, &filter, &mut compressed, &mut attack));
+		blocks.finish_runs(|blocks| {
+			engine::with_best(Compress { state: &mut state, blocks, filter: &filter, compressed: &mut compressed, attack: &mut attack });
+		});
 		let digest = sha1::to_bytes(&state);
 		match attack {
 			Some(offset) => Err(Collision { digest, offset }),
@@ -138,15 +142,27 @@ impl<F: Prefilter> std::io::Write for Sha1Checked<F> {
 	}
 }
 
-/// Compress one block, as plain SHA-1 does, and note its offset if it is the first to complete an attack.
-fn compress(state: &mut State, block: &[u8; BLOCK], filter: &impl Prefilter, compressed: &mut u64, attack: &mut Option<u64>) {
-	let input = *state;
-	let w = sha1::compress(state, block);
-	let left = filter.candidates(&w);
-	if left != 0 && completes_attack(&input, &w, state, left) && attack.is_none() {
-		*attack = Some(*compressed * BLOCK as u64);
+/// Compress `blocks`, as plain SHA-1 does, and note the offset of the first block to complete an attack.
+struct Compress<'a, F> {
+	state: &'a mut State,
+	blocks: &'a [[u8; BLOCK]],
+	filter: &'a F,
+	compressed: &'a mut u64,
+	attack: &'a mut Option<u64>,
+}
+
+impl<F: Prefilter> Work for Compress<'_, F> {
+	type Output = ();
+	fn with(self, engine: impl Engine) {
+		let Self { state, blocks, filter, compressed, attack } = self;
+		engine.sha1(state, blocks, |input, w, output| {
+			let left = filter.candidates_by(engine, w);
+			if left != 0 && completes_attack(input, w, output, left) && attack.is_none() {
+				*attack = Some(*compressed * BLOCK as u64);
+			}
+			*compressed += 1;
+		});
 	}
-	*compressed += 1;
 }
 
 /// The states before the two test steps.

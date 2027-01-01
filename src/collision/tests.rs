@@ -2,6 +2,7 @@ use super::prefilter::RELATIONS;
 use super::vectors::{COUNT, Family, index};
 use super::*;
 use crate::Sha1;
+use crate::engine::tests::with_every;
 
 const SHATTERED: [&[u8]; 2] = [include_bytes!("../../tests/data/shattered-1-prefix.bin"), include_bytes!("../../tests/data/shattered-2-prefix.bin")];
 const SHA_MBLES: [&[u8]; 2] = [include_bytes!("../../tests/data/sha-mbles-1.bin"), include_bytes!("../../tests/data/sha-mbles-2.bin")];
@@ -232,4 +233,20 @@ fn the_prefilter_tests_every_relation() {
 		assert_eq!(set(true), 1, "relation {n} holds, and so do its vector's others");
 		assert_eq!(set(false), 0, "relation {n} is broken");
 	}
+}
+
+/// The tests above take the best engine this processor has; here the ones that hash or filter run with each.
+#[test]
+fn every_engine_refuses_and_filters_the_same() {
+	with_every(|| {
+		fixtures_are_refused_with_the_plain_digest_and_the_block();
+		data_after_the_attack_changes_nothing_but_the_digest();
+		data_before_the_attack_moves_it_off_its_chaining_value();
+		one_byte_changed_in_the_block_is_not_an_attack();
+		ordinary_data_gets_the_plain_digest();
+		the_prefilter_changes_no_result();
+		the_prefilter_keeps_the_vector_that_finds_the_fixtures();
+		the_bit_sliced_prefilter_reads_the_table_plainly();
+		the_prefilter_tests_every_relation();
+	});
 }

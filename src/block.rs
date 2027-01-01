@@ -18,8 +18,8 @@ impl Blocks {
 		Self { pending: [0; BLOCK], pending_len: 0, total: 0 }
 	}
 
-	/// Take in `data`, calling `compress` on each block it completes.
-	pub(crate) fn update(&mut self, mut data: &[u8], mut compress: impl FnMut(&[u8; BLOCK])) {
+	/// Take in `data`, calling `compress` on the blocks it completes, as many at a time as lie side by side.
+	pub(crate) fn update_runs(&mut self, mut data: &[u8], mut compress: impl FnMut(&[[u8; BLOCK]])) {
 		self.total = self.total.wrapping_add(data.len() as u64);
 		if self.pending_len > 0 {
 			let take = data.len().min(BLOCK - self.pending_len);
@@ -29,19 +29,19 @@ impl Blocks {
 			if self.pending_len < BLOCK {
 				return;
 			}
-			compress(&self.pending);
+			compress(std::slice::from_ref(&self.pending));
 			self.pending_len = 0;
 		}
 		let (blocks, rest) = data.as_chunks::<BLOCK>();
-		for block in blocks {
-			compress(block);
+		if !blocks.is_empty() {
+			compress(blocks);
 		}
 		self.pending[..rest.len()].copy_from_slice(rest);
 		self.pending_len = rest.len();
 	}
 
-	/// Pad the message and compress its last block or two.
-	pub(crate) fn finish(mut self, mut compress: impl FnMut(&[u8; BLOCK])) {
+	/// Pad the message, and call `compress` on its last block or two.
+	pub(crate) fn finish_runs(self, compress: impl FnOnce(&[[u8; BLOCK]])) {
 		let bits = self.total.wrapping_mul(8);
 		let mut tail = [0u8; 2 * BLOCK];
 		tail[..self.pending_len].copy_from_slice(&self.pending[..self.pending_len]);
@@ -50,10 +50,20 @@ impl Blocks {
 		let end = if self.pending_len < BLOCK - 8 { BLOCK } else { 2 * BLOCK };
 		tail[end - 8..end].copy_from_slice(&bits.to_be_bytes());
 		let (blocks, _) = tail[..end].as_chunks::<BLOCK>();
-		for block in blocks {
-			compress(block);
-		}
-		self.pending_len = 0;
+		compress(blocks);
+	}
+}
+
+/// Block by block, as the tests look at them.
+#[cfg(test)]
+impl Blocks {
+	fn update(&mut self, data: &[u8], compress: impl FnMut(&[u8; BLOCK])) {
+		let mut compress = compress;
+		self.update_runs(data, |blocks| blocks.iter().for_each(&mut compress));
+	}
+
+	fn finish(self, compress: impl FnMut(&[u8; BLOCK])) {
+		self.finish_runs(|blocks| blocks.iter().for_each(compress));
 	}
 }
 
