@@ -146,33 +146,64 @@ impl std::io::Write for Sha256 {
 	}
 }
 
+/// One step. It writes only what changes: `d`, and `h`, which is the next step's `a`. So no value moves from variable
+/// to variable; the next step is this one with the names turned by one place.
+///
+/// The choice and the majority are FIPS 180-4's, with fewer operations: the next step's `b ^ c` is this one's `a ^ b`,
+/// which the compiler sees.
+macro_rules! step {
+	($a:ident $b:ident $c:ident $d:ident $e:ident $f:ident $g:ident $h:ident, $word_and_k:expr) => {
+		let choose = $g ^ ($e & ($f ^ $g));
+		let majority = $b ^ (($a ^ $b) & ($b ^ $c));
+		let s1 = $e.rotate_right(6) ^ $e.rotate_right(11) ^ $e.rotate_right(25);
+		let s0 = $a.rotate_right(2) ^ $a.rotate_right(13) ^ $a.rotate_right(22);
+		$h = $h.wrapping_add($word_and_k).wrapping_add(choose).wrapping_add(s1);
+		$d = $d.wrapping_add($h);
+		$h = $h.wrapping_add(majority).wrapping_add(s0);
+	};
+}
+
+/// Eight steps from step `$t`, after which every name is back in its place. `$word_and_k` gives a step's word and
+/// constant, added.
+macro_rules! eight_steps {
+	($a:ident $b:ident $c:ident $d:ident $e:ident $f:ident $g:ident $h:ident, $word_and_k:ident, $t:expr) => {
+		step!($a $b $c $d $e $f $g $h, $word_and_k($t));
+		step!($h $a $b $c $d $e $f $g, $word_and_k($t + 1));
+		step!($g $h $a $b $c $d $e $f, $word_and_k($t + 2));
+		step!($f $g $h $a $b $c $d $e, $word_and_k($t + 3));
+		step!($e $f $g $h $a $b $c $d, $word_and_k($t + 4));
+		step!($d $e $f $g $h $a $b $c, $word_and_k($t + 5));
+		step!($c $d $e $f $g $h $a $b, $word_and_k($t + 6));
+		step!($b $c $d $e $f $g $h $a, $word_and_k($t + 7));
+	};
+}
+
 fn compress(state: &mut [u32; 8], block: &[u8; BLOCK]) {
-	let mut w = [0u32; 64];
+	// The last 16 words of the message schedule, word t at t mod 16. Each is computed at the step that uses it, while
+	// the processor waits for the steps before; the whole schedule ahead of the steps was slower, in vectors too.
+	let mut w = [0u32; 16];
 	for (word, bytes) in w.iter_mut().zip(block.as_chunks::<4>().0) {
 		*word = u32::from_be_bytes(*bytes);
 	}
-	for t in 16..64 {
-		let s0 = w[t - 15].rotate_right(7) ^ w[t - 15].rotate_right(18) ^ (w[t - 15] >> 3);
-		let s1 = w[t - 2].rotate_right(17) ^ w[t - 2].rotate_right(19) ^ (w[t - 2] >> 10);
-		w[t] = w[t - 16].wrapping_add(s0).wrapping_add(w[t - 7]).wrapping_add(s1);
-	}
+	// Inlined with a constant t, so neither the test nor a remainder is left when it runs.
+	let mut word_and_k = |t: usize| {
+		if t >= 16 {
+			let (w15, w2) = (w[(t - 15) % 16], w[(t - 2) % 16]);
+			let s0 = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3);
+			let s1 = w2.rotate_right(17) ^ w2.rotate_right(19) ^ (w2 >> 10);
+			w[t % 16] = w[t % 16].wrapping_add(s0).wrapping_add(w[(t - 7) % 16]).wrapping_add(s1);
+		}
+		w[t % 16].wrapping_add(K[t])
+	};
 	let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-	for t in 0..64 {
-		let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-		let choose = (e & f) ^ (!e & g);
-		let t1 = h.wrapping_add(s1).wrapping_add(choose).wrapping_add(K[t]).wrapping_add(w[t]);
-		let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-		let majority = (a & b) ^ (a & c) ^ (b & c);
-		let t2 = s0.wrapping_add(majority);
-		h = g;
-		g = f;
-		f = e;
-		e = d.wrapping_add(t1);
-		d = c;
-		c = b;
-		b = a;
-		a = t1.wrapping_add(t2);
-	}
+	eight_steps!(a b c d e f g h, word_and_k, 0);
+	eight_steps!(a b c d e f g h, word_and_k, 8);
+	eight_steps!(a b c d e f g h, word_and_k, 16);
+	eight_steps!(a b c d e f g h, word_and_k, 24);
+	eight_steps!(a b c d e f g h, word_and_k, 32);
+	eight_steps!(a b c d e f g h, word_and_k, 40);
+	eight_steps!(a b c d e f g h, word_and_k, 48);
+	eight_steps!(a b c d e f g h, word_and_k, 56);
 	for (s, v) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
 		*s = s.wrapping_add(v);
 	}
