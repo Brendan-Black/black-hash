@@ -140,8 +140,10 @@ impl<F: Prefilter> std::io::Write for Sha1Checked<F> {
 
 /// Compress one block, as plain SHA-1 does, and note its offset if it is the first to complete an attack.
 fn compress(state: &mut State, block: &[u8; BLOCK], filter: &impl Prefilter, compressed: &mut u64, attack: &mut Option<u64>) {
-	let w = sha1::expand(block);
-	if compress_checked(state, &w, filter) && attack.is_none() {
+	let input = *state;
+	let w = sha1::compress(state, block);
+	let left = filter.candidates(&w);
+	if left != 0 && completes_attack(&input, &w, state, left) && attack.is_none() {
 		*attack = Some(*compressed * BLOCK as u64);
 	}
 	*compressed += 1;
@@ -154,6 +156,23 @@ struct Saved {
 }
 
 impl Saved {
+	/// From the block's input and output chaining values, and its expanded message `w`. Few blocks need these states, so
+	/// the compression doesn't stop to save them: its last steps are undone instead, which gives the same.
+	fn undo(input: &State, w: &Expanded, output: &State) -> Self {
+		let mut s = *output;
+		for (word, before) in s.iter_mut().zip(input) {
+			*word = word.wrapping_sub(*before);
+		}
+		for t in (65..80).rev() {
+			sha1::step_back(&mut s, w, t);
+		}
+		let at65 = s;
+		for t in (58..65).rev() {
+			sha1::step_back(&mut s, w, t);
+		}
+		Self { at58: s, at65 }
+	}
+
 	fn before(&self, test: TestStep) -> State {
 		match test {
 			TestStep::At58 => self.at58,
@@ -162,22 +181,14 @@ impl Saved {
 	}
 }
 
-/// Compress the expanded block `w` into the chaining value `ihv`, and say whether it completes an attack along any of
-/// the vectors `filter` leaves.
-fn compress_checked(ihv: &mut State, w: &Expanded, filter: &impl Prefilter) -> bool {
-	let mut s = *ihv;
-	sha1::steps(&mut s, w, 0..58);
-	let at58 = s;
-	sha1::steps(&mut s, w, 58..65);
-	let at65 = s;
-	sha1::steps(&mut s, w, 65..80);
-	sha1::add(ihv, &s);
-	let saved = Saved { at58, at65 };
-	let mut left = filter.candidates(w);
+/// Whether the block with expanded message `w`, which took the chaining value from `input` to `output`, completes an
+/// attack along any of the vectors `left` by the pre-filter.
+fn completes_attack(input: &State, w: &Expanded, output: &State, mut left: u32) -> bool {
+	let saved = Saved::undo(input, w, output);
 	while left != 0 {
 		let n = left.trailing_zeros() as usize;
 		left &= left - 1;
-		if partner_collides(&VECTORS[n], w, &saved, ihv) {
+		if partner_collides(&VECTORS[n], w, &saved, output) {
 			return true;
 		}
 	}

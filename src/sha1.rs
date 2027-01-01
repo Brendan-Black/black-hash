@@ -33,13 +33,17 @@ impl Sha1 {
 	/// Feed it more data.
 	pub fn update(&mut self, data: &[u8]) {
 		let state = &mut self.state;
-		self.blocks.update(data, |block| compress(state, &expand(block)));
+		self.blocks.update(data, |block| {
+			compress(state, block);
+		});
 	}
 
 	/// The digest of everything fed in.
 	pub fn finish(mut self) -> [u8; LEN] {
 		let state = &mut self.state;
-		self.blocks.finish(|block| compress(state, &expand(block)));
+		self.blocks.finish(|block| {
+			compress(state, block);
+		});
 		to_bytes(&self.state)
 	}
 
@@ -91,14 +95,28 @@ pub(crate) fn to_bytes(state: &State) -> [u8; LEN] {
 	out
 }
 
-/// Expand a block to the 80 words the steps use.
-pub(crate) fn expand(block: &[u8; BLOCK]) -> Expanded {
+/// The block's own 16 words, and zeros where the other 64 go.
+#[inline(always)]
+fn given_words(block: &[u8; BLOCK]) -> Expanded {
 	let mut w = [0; 80];
 	for (word, bytes) in w.iter_mut().zip(block.as_chunks::<4>().0) {
 		*word = u32::from_be_bytes(*bytes);
 	}
+	w
+}
+
+/// Word `t`, 16 or later, from the words before it.
+#[inline(always)]
+fn expanded_word(w: &Expanded, t: usize) -> u32 {
+	(w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16]).rotate_left(1)
+}
+
+/// Expand a block to the 80 words the steps use, as [`compress`] does on its way.
+#[cfg(test)]
+pub(crate) fn expand(block: &[u8; BLOCK]) -> Expanded {
+	let mut w = given_words(block);
 	for t in 16..80 {
-		w[t] = (w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16]).rotate_left(1);
+		w[t] = expanded_word(&w, t);
 	}
 	w
 }
@@ -163,11 +181,56 @@ pub(crate) fn add(ihv: &mut State, s: &State) {
 	}
 }
 
-/// The whole compression function, on an expanded block.
-pub(crate) fn compress(ihv: &mut State, w: &Expanded) {
-	let mut s = *ihv;
-	steps(&mut s, w, 0..80);
-	add(ihv, &s);
+/// One step, word and constant added first and the newest value last, since that one the processor waits for. It writes
+/// only what changes: `e`, which is the next step's `a`, and `b`. So no value moves from variable to variable; the next
+/// step is this one with the names turned by one place.
+macro_rules! step {
+	($f:ident, $k:expr, $a:ident $b:ident $c:ident $d:ident $e:ident, $word:expr) => {
+		$e = $e.wrapping_add($word).wrapping_add($k).wrapping_add($f($b, $c, $d)).wrapping_add($a.rotate_left(5));
+		$b = $b.rotate_left(30);
+	};
+}
+
+/// Five steps from step `$t`, after which every name is back in its place.
+macro_rules! five_steps {
+	($f:ident, $k:expr, $a:ident $b:ident $c:ident $d:ident $e:ident, $word:ident, $t:expr) => {
+		step!($f, $k, $a $b $c $d $e, $word($t));
+		step!($f, $k, $e $a $b $c $d, $word($t + 1));
+		step!($f, $k, $d $e $a $b $c, $word($t + 2));
+		step!($f, $k, $c $d $e $a $b, $word($t + 3));
+		step!($f, $k, $b $c $d $e $a, $word($t + 4));
+	};
+}
+
+/// The round of 20 steps from step `$t`.
+macro_rules! twenty_steps {
+	($f:ident, $k:expr, $a:ident $b:ident $c:ident $d:ident $e:ident, $word:ident, $t:expr) => {
+		five_steps!($f, $k, $a $b $c $d $e, $word, $t);
+		five_steps!($f, $k, $a $b $c $d $e, $word, $t + 5);
+		five_steps!($f, $k, $a $b $c $d $e, $word, $t + 10);
+		five_steps!($f, $k, $a $b $c $d $e, $word, $t + 15);
+	};
+}
+
+/// The whole compression function. It returns the expanded block, which collision detection looks at; each word is
+/// computed at the step that uses it, while the processor waits for the steps before.
+#[inline(always)]
+pub(crate) fn compress(ihv: &mut State, block: &[u8; BLOCK]) -> Expanded {
+	let mut w = given_words(block);
+	// Inlined with a constant t, so the test is gone when it runs.
+	let mut word = |t: usize| {
+		if t >= 16 {
+			w[t] = expanded_word(&w, t);
+		}
+		w[t]
+	};
+	let [mut a, mut b, mut c, mut d, mut e] = *ihv;
+	twenty_steps!(choose, K[0], a b c d e, word, 0);
+	twenty_steps!(parity, K[1], a b c d e, word, 20);
+	twenty_steps!(majority, K[2], a b c d e, word, 40);
+	twenty_steps!(parity, K[3], a b c d e, word, 60);
+	add(ihv, &[a, b, c, d, e]);
+	w
 }
 
 #[cfg(test)]
